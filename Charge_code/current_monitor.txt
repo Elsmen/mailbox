@@ -1,0 +1,177 @@
+/*
+ * CN3065 Solar Charger Direct Pad Monitoring
+ * For Particle Photon 2
+ * 
+ * Wiring:
+ * CN3065 Voltage Pads (4.02V reading) → Voltage Divider → Photon 2 A0
+ * CN3065 Current Sense Pads (0.2V reading) → Photon 2 A1 (direct connection)
+ * CN3065 GND → Photon 2 GND (common ground)
+ * 
+ * Voltage Divider for Battery Voltage (4.02V → 3.3V max):
+ * CN3065 Voltage Pad → 10kΩ resistor → A0 → 8.2kΩ resistor → GND
+ * This creates roughly 1.8:1 ratio (4.02V becomes ~2.2V at A0)
+ */
+
+#include "Particle.h"
+
+// Pin definitions
+const int VOLTAGE_PIN = A0;      // Battery voltage (through voltage divider)
+const int CURRENT_SENSE_PIN = A1; // Current sense voltage (direct)
+
+// Calibration constants
+const float VOLTAGE_DIVIDER_RATIO = 1.82; // Adjust based on your resistor values
+const float ADC_REFERENCE = 3.3;          // Photon 2 ADC reference voltage
+const int ADC_RESOLUTION = 4096;           // 12-bit ADC
+const float CURRENT_SENSE_RESISTOR = 0.1;  // Typical value in ohms (you may need to measure this)
+
+// Variables for readings
+float batteryVoltage = 0;
+float chargingCurrent = 0;
+float chargingPower = 0;
+unsigned long lastReading = 0;
+const unsigned long READING_INTERVAL = 1000; // Read every second
+
+// Moving average for smoother readings
+const int SAMPLES = 10;
+float voltageReadings[SAMPLES];
+float currentReadings[SAMPLES];
+int sampleIndex = 0;
+bool samplesReady = false;
+
+void setup() {
+    Serial.begin(115200);
+    while(!Serial.isConnected()) {
+        Particle.process();
+    }
+    
+    Serial.println("CN3065 Solar Charger Direct Pad Monitor");
+    Serial.println("Calibrating...");
+    
+    // Initialize sample arrays
+    for(int i = 0; i < SAMPLES; i++) {
+        voltageReadings[i] = 0;
+        currentReadings[i] = 0;
+    }
+    
+    // Take some initial readings to stabilize
+    for(int i = 0; i < 20; i++) {
+        analogRead(VOLTAGE_PIN);
+        analogRead(CURRENT_SENSE_PIN);
+        delay(50);
+    }
+    
+    Serial.println("Calibration complete!");
+    Serial.println("\nTime(s)\tBattery(V)\tCurrent(mA)\tPower(mW)\tStatus");
+    Serial.println("--------------------------------------------------------");
+}
+
+void loop() {
+    if (millis() - lastReading >= READING_INTERVAL) {
+        lastReading = millis();
+        
+        // Read raw ADC values
+        int voltageADC = analogRead(VOLTAGE_PIN);
+        int currentADC = analogRead(CURRENT_SENSE_PIN);
+        
+        // Convert to actual voltages
+        float voltageReading = (voltageADC * ADC_REFERENCE) / ADC_RESOLUTION;
+        float currentSenseVoltage = (currentADC * ADC_REFERENCE) / ADC_RESOLUTION;
+        
+        // Calculate actual battery voltage (compensate for voltage divider)
+        batteryVoltage = voltageReading * VOLTAGE_DIVIDER_RATIO;
+        
+        // Calculate charging current from sense voltage
+        // Current = Voltage across sense resistor / Resistance
+        chargingCurrent = (currentSenseVoltage / CURRENT_SENSE_RESISTOR) * 1000; // Convert to mA
+        
+        // Calculate power
+        chargingPower = batteryVoltage * chargingCurrent; // mW
+        
+        // Add to moving average
+        voltageReadings[sampleIndex] = batteryVoltage;
+        currentReadings[sampleIndex] = chargingCurrent;
+        sampleIndex = (sampleIndex + 1) % SAMPLES;
+        if(sampleIndex == 0) samplesReady = true;
+        
+        // Calculate averages if we have enough samples
+        if(samplesReady) {
+            float avgVoltage = 0, avgCurrent = 0;
+            for(int i = 0; i < SAMPLES; i++) {
+                avgVoltage += voltageReadings[i];
+                avgCurrent += currentReadings[i];
+            }
+            avgVoltage /= SAMPLES;
+            avgCurrent /= SAMPLES;
+            
+            // Use averaged values
+            batteryVoltage = avgVoltage;
+            chargingCurrent = avgCurrent;
+            chargingPower = batteryVoltage * chargingCurrent;
+        }
+        
+        // Determine charging status
+        String status = getChargingStatus(chargingCurrent, batteryVoltage);
+        
+        // Print readings
+        Serial.printf("%.1f\t%.3f\t\t%.1f\t\t%.1f\t\t%s\n", 
+                     millis()/1000.0, batteryVoltage, chargingCurrent, chargingPower, status.c_str());
+        
+        // Publish to Particle Cloud (optional)
+        if (Particle.connected()) {
+            String data = String::format("%.3f,%.1f,%.1f", batteryVoltage, chargingCurrent, chargingPower);
+            Particle.publish("solar_monitor", data, PRIVATE);
+        }
+        
+        // Safety warnings
+        checkSafetyLimits();
+        
+        // Debug raw readings (comment out after calibration)
+        Serial.printf("DEBUG: Raw ADC - Voltage: %d (%.3fV), Current: %d (%.3fV)\n", 
+                     voltageADC, voltageReading, currentADC, currentSenseVoltage);
+    }
+    
+    delay(10);
+}
+
+String getChargingStatus(float current, float voltage) {
+    if (current > 50) { // More than 50mA charging
+        if (voltage < 3.6) return "CHARGING-LOW";
+        else if (voltage < 4.0) return "CHARGING-MID";
+        else return "CHARGING-HIGH";
+    } else if (current > 10) {
+        return "TRICKLE";
+    } else if (voltage > 4.15) {
+        return "FULL/FLOAT";
+    } else {
+        return "IDLE";
+    }
+}
+
+void checkSafetyLimits() {
+    if (chargingCurrent > 1500) { // Over 1.5A
+        Serial.println("WARNING: High charging current!");
+        Particle.publish("solar_alert", "High current", PRIVATE);
+    }
+    
+    if (batteryVoltage > 4.25) { // Over 4.25V
+        Serial.println("WARNING: High battery voltage!");
+        Particle.publish("solar_alert", "High voltage", PRIVATE);
+    }
+    
+    if (batteryVoltage < 3.0) { // Under 3.0V
+        Serial.println("WARNING: Low battery voltage!");
+        Particle.publish("solar_alert", "Low voltage", PRIVATE);
+    }
+}
+
+// Function to help with calibration
+void printCalibrationInfo() {
+    Serial.println("\n=== CALIBRATION HELPER ===");
+    Serial.printf("If your multimeter reads %.2fV on voltage pads,\n", 4.02);
+    Serial.printf("and Photon reads %.3fV, then adjust VOLTAGE_DIVIDER_RATIO to %.2f\n", 
+                 batteryVoltage/VOLTAGE_DIVIDER_RATIO, 4.02/(batteryVoltage/VOLTAGE_DIVIDER_RATIO));
+    
+    Serial.printf("If your multimeter reads %.2fV on current pads,\n", 0.2);
+    Serial.printf("this suggests %.0fmA charging current\n", (0.2/CURRENT_SENSE_RESISTOR)*1000);
+    Serial.println("===========================\n");
+}

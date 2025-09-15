@@ -1,0 +1,2 @@
+CN3065 Current Pad (+) -------- A1 (Photon 2)
+CN3065 Current Pad (-) -------- GND (Photon 2)
